@@ -1,0 +1,999 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Gerador de Chaves de Acesso (offline)
+=====================================
+- Cadastro de clientes (razão social + CPF/CNPJ) e geração de chave de acesso.
+- Só o HASH da chave é gravado; a chave aparece uma única vez, ao ser gerada.
+- Acesso ao app protegido por login de administrador (senha com scrypt),
+  bloqueio após tentativas erradas, troca de senha e código de recuperação.
+- Revogar / reativar / renovar validade / regerar chave. Tudo com log de auditoria.
+- Backup e restauração criptografados (requer:  pip install cryptography).
+
+Uso:
+    python gerador_chaves.py                       -> abre o aplicativo
+    python gerador_chaves.py --verificar CHAVE     -> valida uma chave (exit 0 = ok)
+    python gerador_chaves.py --verificar CHAVE --doc 12345678000190
+
+Para usar a validação dentro do seu ERP/SaaS (Python):
+    from gerador_chaves import verificar_chave
+    r = verificar_chave(chave_informada, documento="12345678000190")
+    if not r["ok"]: negar_conexao(r["motivo"])
+"""
+import base64
+import contextlib
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import sys
+import tempfile
+from datetime import datetime, timedelta
+
+# --------------------------------------------------------------------------
+# Configuração
+# --------------------------------------------------------------------------
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.environ.get("CHAVES_DATA_DIR", os.path.join(APP_DIR, "dados"))
+DB_PATH = os.path.join(DATA_DIR, "chaves.db")
+
+PREFIXO = "DAL"
+ALFABETO = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # sem I, O, 0, 1 (evita confusão)
+GRUPOS = 5  # DAL-XXXX-XXXX-XXXX-XXXX-XXXX  (20 caracteres = 100 bits)
+
+MAX_TENTATIVAS = 5
+BLOQUEIO_MINUTOS = 5
+INATIVIDADE_MIN = 10  # bloqueia o app após X minutos sem uso
+BACKUP_MAGIC = b"DALBK1"
+
+
+# --------------------------------------------------------------------------
+# Utilitários
+# --------------------------------------------------------------------------
+def agora():
+    return datetime.now()
+
+
+def iso(dt):
+    return dt.isoformat(timespec="seconds")
+
+
+def so_digitos(s):
+    return re.sub(r"\D", "", s or "")
+
+
+def valida_cpf(cpf):
+    d = so_digitos(cpf)
+    if len(d) != 11 or d == d[0] * 11:
+        return False
+    for n in (9, 10):
+        soma = sum(int(d[i]) * (n + 1 - i) for i in range(n))
+        dv = (soma * 10) % 11 % 10
+        if dv != int(d[n]):
+            return False
+    return True
+
+
+def valida_cnpj(cnpj):
+    d = so_digitos(cnpj)
+    if len(d) != 14 or d == d[0] * 14:
+        return False
+    pesos1 = [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2]
+    pesos2 = [6] + pesos1
+    for pesos, pos in ((pesos1, 12), (pesos2, 13)):
+        soma = sum(int(d[i]) * pesos[i] for i in range(pos))
+        resto = soma % 11
+        dv = 0 if resto < 2 else 11 - resto
+        if dv != int(d[pos]):
+            return False
+    return True
+
+
+def tipo_documento(doc):
+    d = so_digitos(doc)
+    if len(d) == 11 and valida_cpf(d):
+        return "CPF"
+    if len(d) == 14 and valida_cnpj(d):
+        return "CNPJ"
+    return None
+
+
+def formata_documento(doc):
+    d = so_digitos(doc)
+    if len(d) == 11:
+        return f"{d[:3]}.{d[3:6]}.{d[6:9]}-{d[9:]}"
+    if len(d) == 14:
+        return f"{d[:2]}.{d[2:5]}.{d[5:8]}/{d[8:12]}-{d[12:]}"
+    return doc
+
+
+# --------------------------------------------------------------------------
+# Senhas (scrypt, só biblioteca padrão)
+# --------------------------------------------------------------------------
+def hash_senha(senha):
+    salt = secrets.token_bytes(16)
+    n, r, p = 2 ** 14, 8, 1
+    dk = hashlib.scrypt(senha.encode("utf-8"), salt=salt, n=n, r=r, p=p, dklen=32)
+    return "scrypt${}${}${}${}${}".format(
+        n, r, p, base64.b64encode(salt).decode(), base64.b64encode(dk).decode()
+    )
+
+
+def confere_senha(senha, armazenado):
+    try:
+        _, n, r, p, salt, dk = armazenado.split("$")
+        calc = hashlib.scrypt(
+            senha.encode("utf-8"),
+            salt=base64.b64decode(salt),
+            n=int(n), r=int(r), p=int(p), dklen=32,
+        )
+        return hmac.compare_digest(calc, base64.b64decode(dk))
+    except Exception:
+        return False
+
+
+def valida_politica_senha(usuario, senha):
+    if len(senha) < 10:
+        raise ValueError("A senha deve ter pelo menos 10 caracteres.")
+    if not re.search(r"[A-Za-z]", senha) or not re.search(r"\d", senha):
+        raise ValueError("A senha deve conter letras e números.")
+    if usuario and senha.lower() == usuario.lower():
+        raise ValueError("A senha não pode ser igual ao usuário.")
+
+
+# --------------------------------------------------------------------------
+# Banco de dados
+# --------------------------------------------------------------------------
+@contextlib.contextmanager
+def db():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    con = sqlite3.connect(DB_PATH)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA foreign_keys = ON")
+    try:
+        yield con
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
+
+
+def init_db():
+    with db() as con:
+        con.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS meta (
+                chave TEXT PRIMARY KEY, valor TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS admin (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                usuario TEXT NOT NULL,
+                senha_hash TEXT NOT NULL,
+                recuperacao_hash TEXT NOT NULL,
+                tentativas INTEGER NOT NULL DEFAULT 0,
+                bloqueado_ate TEXT,
+                senha_alterada_em TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS clientes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                razao_social TEXT NOT NULL,
+                documento TEXT NOT NULL,
+                tipo_doc TEXT NOT NULL,
+                observacao TEXT,
+                chave_prefixo TEXT NOT NULL,
+                chave_hash TEXT NOT NULL UNIQUE,
+                criada_em TEXT NOT NULL,
+                expira_em TEXT,
+                revogada_em TEXT,
+                ultimo_uso TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_clientes_prefixo ON clientes(chave_prefixo);
+            CREATE INDEX IF NOT EXISTS idx_clientes_doc ON clientes(documento);
+            CREATE TABLE IF NOT EXISTS auditoria (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                quando TEXT NOT NULL,
+                evento TEXT NOT NULL,
+                detalhe TEXT
+            );
+            """
+        )
+        row = con.execute("SELECT valor FROM meta WHERE chave='segredo'").fetchone()
+        if not row:
+            con.execute(
+                "INSERT INTO meta (chave, valor) VALUES ('segredo', ?)",
+                (secrets.token_hex(32),),
+            )
+
+
+def log(evento, detalhe=""):
+    with db() as con:
+        con.execute(
+            "INSERT INTO auditoria (quando, evento, detalhe) VALUES (?,?,?)",
+            (iso(agora()), evento, detalhe),
+        )
+
+
+# --------------------------------------------------------------------------
+# Administrador (login, troca de senha, recuperação)
+# --------------------------------------------------------------------------
+def gerar_codigo_recuperacao():
+    grupos = ["".join(secrets.choice(ALFABETO) for _ in range(4)) for _ in range(5)]
+    return "REC-" + "-".join(grupos)
+
+
+def admin_existe():
+    with db() as con:
+        return con.execute("SELECT 1 FROM admin WHERE id=1").fetchone() is not None
+
+
+def criar_admin(usuario, senha):
+    """Cria o administrador (só uma vez). Retorna o código de recuperação."""
+    usuario = (usuario or "").strip()
+    if len(usuario) < 3:
+        raise ValueError("O usuário deve ter pelo menos 3 caracteres.")
+    valida_politica_senha(usuario, senha)
+    if admin_existe():
+        raise ValueError("Já existe um administrador cadastrado.")
+    codigo = gerar_codigo_recuperacao()
+    with db() as con:
+        con.execute(
+            "INSERT INTO admin (id, usuario, senha_hash, recuperacao_hash, senha_alterada_em)"
+            " VALUES (1,?,?,?,?)",
+            (usuario, hash_senha(senha), hash_senha(codigo), iso(agora())),
+        )
+    log("admin_criado", usuario)
+    return codigo
+
+
+def _checa_bloqueio(row):
+    if row["bloqueado_ate"]:
+        ate = datetime.fromisoformat(row["bloqueado_ate"])
+        if ate > agora():
+            minutos = int((ate - agora()).total_seconds() // 60) + 1
+            raise ValueError(f"Acesso bloqueado por tentativas erradas. Tente em {minutos} min.")
+
+
+def _registra_falha(con, row):
+    tent = row["tentativas"] + 1
+    if tent >= MAX_TENTATIVAS:
+        con.execute(
+            "UPDATE admin SET tentativas=0, bloqueado_ate=? WHERE id=1",
+            (iso(agora() + timedelta(minutes=BLOQUEIO_MINUTOS)),),
+        )
+    else:
+        con.execute("UPDATE admin SET tentativas=? WHERE id=1", (tent,))
+
+
+def _limpa_falhas(con):
+    con.execute("UPDATE admin SET tentativas=0, bloqueado_ate=NULL WHERE id=1")
+
+
+def autenticar(usuario, senha):
+    """Retorna True se ok; levanta ValueError com a mensagem se falhar."""
+    with db() as con:
+        row = con.execute("SELECT * FROM admin WHERE id=1").fetchone()
+        if not row:
+            raise ValueError("Administrador não cadastrado.")
+        _checa_bloqueio(row)
+        ok_user = hmac.compare_digest((usuario or "").strip().lower(), row["usuario"].lower())
+        ok_senha = confere_senha(senha or "", row["senha_hash"])  # sempre calcula
+        if ok_user and ok_senha:
+            _limpa_falhas(con)
+            ok = True
+        else:
+            _registra_falha(con, row)
+            ok = False
+    if ok:
+        log("login_ok", usuario)
+        return True
+    log("login_falha", usuario or "")
+    raise ValueError("Usuário ou senha incorretos.")
+
+
+def alterar_senha(senha_atual, nova_senha):
+    with db() as con:
+        row = con.execute("SELECT * FROM admin WHERE id=1").fetchone()
+        _checa_bloqueio(row)
+        if not confere_senha(senha_atual or "", row["senha_hash"]):
+            _registra_falha(con, row)
+            con.commit()
+            raise ValueError("Senha atual incorreta.")
+        valida_politica_senha(row["usuario"], nova_senha)
+        if confere_senha(nova_senha, row["senha_hash"]):
+            raise ValueError("A nova senha deve ser diferente da atual.")
+        con.execute(
+            "UPDATE admin SET senha_hash=?, senha_alterada_em=?, tentativas=0, bloqueado_ate=NULL WHERE id=1",
+            (hash_senha(nova_senha), iso(agora())),
+        )
+    log("senha_alterada")
+
+
+def redefinir_com_recuperacao(codigo, nova_senha):
+    """Redefine a senha com o código de recuperação. Retorna NOVO código."""
+    codigo = (codigo or "").strip().upper()
+    with db() as con:
+        row = con.execute("SELECT * FROM admin WHERE id=1").fetchone()
+        _checa_bloqueio(row)
+        if not confere_senha(codigo, row["recuperacao_hash"]):
+            _registra_falha(con, row)
+            con.commit()
+            raise ValueError("Código de recuperação inválido.")
+        valida_politica_senha(row["usuario"], nova_senha)
+        novo = gerar_codigo_recuperacao()
+        con.execute(
+            "UPDATE admin SET senha_hash=?, recuperacao_hash=?, senha_alterada_em=?,"
+            " tentativas=0, bloqueado_ate=NULL WHERE id=1",
+            (hash_senha(nova_senha), hash_senha(novo), iso(agora())),
+        )
+    log("senha_redefinida_por_recuperacao")
+    return novo
+
+
+def usuario_admin():
+    with db() as con:
+        return con.execute("SELECT usuario FROM admin WHERE id=1").fetchone()["usuario"]
+
+
+# --------------------------------------------------------------------------
+# Chaves de acesso
+# --------------------------------------------------------------------------
+def gerar_chave():
+    grupos = ["".join(secrets.choice(ALFABETO) for _ in range(4)) for _ in range(GRUPOS)]
+    return PREFIXO + "-" + "-".join(grupos)
+
+
+def normaliza_chave(chave):
+    """Aceita com/sem hífens e em minúsculas. Retorna formato canônico ou None."""
+    c = re.sub(r"[^A-Za-z0-9]", "", chave or "").upper()
+    if not c.startswith(PREFIXO) or len(c) != len(PREFIXO) + 4 * GRUPOS:
+        return None
+    corpo = c[len(PREFIXO):]
+    return PREFIXO + "-" + "-".join(corpo[i:i + 4] for i in range(0, len(corpo), 4))
+
+
+def _hash_chave(con, chave_canonica):
+    segredo = con.execute("SELECT valor FROM meta WHERE chave='segredo'").fetchone()["valor"]
+    return hmac.new(segredo.encode(), chave_canonica.encode(), hashlib.sha256).hexdigest()
+
+
+def _prefixo(chave_canonica):
+    return chave_canonica.split("-")[1]  # primeiro grupo após DAL
+
+
+def cadastrar_cliente(razao_social, documento, validade_dias=None, observacao=""):
+    """Cria o cliente e a chave. Retorna (id, chave_em_texto). A chave NÃO é guardada."""
+    razao_social = (razao_social or "").strip()
+    if len(razao_social) < 2:
+        raise ValueError("Informe o nome da empresa / cliente.")
+    tipo = tipo_documento(documento)
+    if not tipo:
+        raise ValueError("CPF/CNPJ inválido. Confira os dígitos.")
+    chave = gerar_chave()
+    expira = iso(agora() + timedelta(days=int(validade_dias))) if validade_dias else None
+    with db() as con:
+        cur = con.execute(
+            "INSERT INTO clientes (razao_social, documento, tipo_doc, observacao,"
+            " chave_prefixo, chave_hash, criada_em, expira_em) VALUES (?,?,?,?,?,?,?,?)",
+            (razao_social, so_digitos(documento), tipo, (observacao or "").strip(),
+             _prefixo(chave), _hash_chave(con, chave), iso(agora()), expira),
+        )
+        cid = cur.lastrowid
+    log("chave_criada", f"cliente={cid} {razao_social}")
+    return cid, chave
+
+
+def status_de(row):
+    if row["revogada_em"]:
+        return "Revogada"
+    if row["expira_em"] and datetime.fromisoformat(row["expira_em"]) < agora():
+        return "Expirada"
+    return "Ativa"
+
+
+def listar_clientes(filtro=""):
+    filtro = (filtro or "").strip().lower()
+    with db() as con:
+        rows = con.execute("SELECT * FROM clientes ORDER BY id DESC").fetchall()
+    if not filtro:
+        return rows
+    d = so_digitos(filtro)
+    return [
+        r for r in rows
+        if filtro in r["razao_social"].lower()
+        or (d and d in r["documento"])
+        or filtro in r["chave_prefixo"].lower()
+    ]
+
+
+def obter_cliente(cid):
+    with db() as con:
+        return con.execute("SELECT * FROM clientes WHERE id=?", (cid,)).fetchone()
+
+
+def revogar(cid):
+    with db() as con:
+        con.execute("UPDATE clientes SET revogada_em=? WHERE id=? AND revogada_em IS NULL",
+                    (iso(agora()), cid))
+    log("chave_revogada", f"cliente={cid}")
+
+
+def reativar(cid):
+    with db() as con:
+        con.execute("UPDATE clientes SET revogada_em=NULL WHERE id=?", (cid,))
+    log("chave_reativada", f"cliente={cid}")
+
+
+def renovar_validade(cid, dias):
+    """dias=None -> sem validade."""
+    expira = iso(agora() + timedelta(days=int(dias))) if dias else None
+    with db() as con:
+        con.execute("UPDATE clientes SET expira_em=? WHERE id=?", (expira, cid))
+    log("validade_renovada", f"cliente={cid} dias={dias}")
+
+
+def regerar_chave(cid):
+    """Gera nova chave para o cliente; a anterior deixa de funcionar. Retorna a nova."""
+    chave = gerar_chave()
+    with db() as con:
+        con.execute(
+            "UPDATE clientes SET chave_prefixo=?, chave_hash=?, criada_em=?, revogada_em=NULL,"
+            " ultimo_uso=NULL WHERE id=?",
+            (_prefixo(chave), _hash_chave(con, chave), iso(agora()), cid),
+        )
+    log("chave_regerada", f"cliente={cid}")
+    return chave
+
+
+def verificar_chave(chave, documento=None):
+    """
+    Valida uma chave. Retorna dict:
+      {"ok": bool, "motivo": str, "cliente_id": int|None, "razao_social": str|None}
+    Se `documento` for informado, também exige que seja o CPF/CNPJ do dono da chave.
+    """
+    negado = {"ok": False, "cliente_id": None, "razao_social": None}
+    canon = normaliza_chave(chave)
+    if not canon:
+        return {**negado, "motivo": "Formato de chave inválido."}
+    with db() as con:
+        h = _hash_chave(con, canon)
+        candidatos = con.execute(
+            "SELECT * FROM clientes WHERE chave_prefixo=?", (_prefixo(canon),)
+        ).fetchall()
+        achado = next((r for r in candidatos if hmac.compare_digest(r["chave_hash"], h)), None)
+        if not achado:
+            con.execute("INSERT INTO auditoria (quando, evento, detalhe) VALUES (?,?,?)",
+                        (iso(agora()), "verificacao_falha", f"prefixo={_prefixo(canon)}"))
+            return {**negado, "motivo": "Chave não encontrada."}
+        st = status_de(achado)
+        if st != "Ativa":
+            return {**negado, "cliente_id": achado["id"],
+                    "motivo": f"Chave {st.lower()}."}
+        if documento and so_digitos(documento) != achado["documento"]:
+            return {**negado, "motivo": "Chave não pertence a este CPF/CNPJ."}
+        con.execute("UPDATE clientes SET ultimo_uso=? WHERE id=?", (iso(agora()), achado["id"]))
+        return {"ok": True, "motivo": "Chave válida.", "cliente_id": achado["id"],
+                "razao_social": achado["razao_social"]}
+
+
+def ultimos_eventos(limite=200):
+    with db() as con:
+        return con.execute(
+            "SELECT * FROM auditoria ORDER BY id DESC LIMIT ?", (limite,)
+        ).fetchall()
+
+
+# --------------------------------------------------------------------------
+# Backup criptografado
+# --------------------------------------------------------------------------
+def _fernet(senha, salt):
+    try:
+        from cryptography.fernet import Fernet
+    except ImportError:
+        raise ValueError(
+            "Para backup criptografado instale a biblioteca:\n\n    pip install cryptography"
+        )
+    dk = hashlib.scrypt(senha.encode("utf-8"), salt=salt, n=2 ** 15, r=8, p=1,
+                        dklen=32, maxmem=128 * 1024 * 1024)
+    return Fernet(base64.urlsafe_b64encode(dk))
+
+
+def backup_criptografado(destino, senha_backup):
+    if len(senha_backup or "") < 8:
+        raise ValueError("A senha do backup deve ter pelo menos 8 caracteres.")
+    f_dummy = _fernet("x" * 8, b"0" * 16)  # falha cedo se faltar a biblioteca
+    del f_dummy
+    with tempfile.TemporaryDirectory() as tmp:
+        copia = os.path.join(tmp, "copia.db")
+        src = sqlite3.connect(DB_PATH)
+        dst = sqlite3.connect(copia)
+        with dst:
+            src.backup(dst)
+        src.close()
+        dst.close()
+        with open(copia, "rb") as fh:
+            dados = fh.read()
+    salt = secrets.token_bytes(16)
+    token = _fernet(senha_backup, salt).encrypt(dados)
+    with open(destino, "wb") as fh:
+        fh.write(BACKUP_MAGIC + salt + token)
+    log("backup_criado", os.path.basename(destino))
+
+
+def restaurar_backup(origem, senha_backup):
+    with open(origem, "rb") as fh:
+        conteudo = fh.read()
+    if not conteudo.startswith(BACKUP_MAGIC):
+        raise ValueError("Arquivo de backup inválido.")
+    salt = conteudo[len(BACKUP_MAGIC):len(BACKUP_MAGIC) + 16]
+    token = conteudo[len(BACKUP_MAGIC) + 16:]
+    try:
+        dados = _fernet(senha_backup, salt).decrypt(token)
+    except ValueError:
+        raise
+    except Exception:
+        raise ValueError("Senha do backup incorreta ou arquivo corrompido.")
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_db = os.path.join(tmp, "restaurar.db")
+        with open(tmp_db, "wb") as fh:
+            fh.write(dados)
+        con = sqlite3.connect(tmp_db)
+        try:
+            ok = con.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+            tabelas = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        finally:
+            con.close()
+        if not ok or not {"admin", "clientes", "meta"} <= tabelas:
+            raise ValueError("O backup não é um banco válido deste aplicativo.")
+        if os.path.exists(DB_PATH):
+            shutil.copy2(DB_PATH, DB_PATH + ".antes-restauracao")
+        shutil.copy2(tmp_db, DB_PATH)
+    log("backup_restaurado", os.path.basename(origem))
+
+
+# --------------------------------------------------------------------------
+# Interface gráfica (Tkinter)
+# --------------------------------------------------------------------------
+try:
+    import tkinter as tk
+    from tkinter import ttk, messagebox, filedialog
+except ImportError:  # servidor sem interface
+    tk = None
+
+
+if tk:
+    class FormDialog(tk.Toplevel):
+        """Formulário modal genérico. Resultado em self.resultado (dict) ou None."""
+
+        def __init__(self, parent, titulo, campos, ok="OK", aviso=None):
+            super().__init__(parent)
+            self.title(titulo)
+            self.resizable(False, False)
+            self.transient(parent)
+            self.resultado = None
+            self._vars = {}
+            frm = ttk.Frame(self, padding=14)
+            frm.grid()
+            r = 0
+            if aviso:
+                ttk.Label(frm, text=aviso, wraplength=380, justify="left").grid(
+                    row=r, column=0, columnspan=2, sticky="w", pady=(0, 8))
+                r += 1
+            primeiro = None
+            for c in campos:
+                ttk.Label(frm, text=c["rotulo"]).grid(row=r, column=0, sticky="w", pady=3, padx=(0, 8))
+                var = tk.StringVar(value=c.get("padrao", ""))
+                tipo = c.get("tipo", "texto")
+                if tipo == "senha":
+                    w = ttk.Entry(frm, textvariable=var, show="•", width=34)
+                elif tipo == "opcoes":
+                    w = ttk.Combobox(frm, textvariable=var, values=c["opcoes"], state="readonly", width=31)
+                    var.set(c.get("padrao", c["opcoes"][0]))
+                else:
+                    w = ttk.Entry(frm, textvariable=var, width=34)
+                w.grid(row=r, column=1, pady=3)
+                primeiro = primeiro or w
+                self._vars[c["chave"]] = var
+                r += 1
+            bt = ttk.Frame(frm)
+            bt.grid(row=r, column=0, columnspan=2, sticky="e", pady=(10, 0))
+            ttk.Button(bt, text="Cancelar", command=self.destroy).pack(side="right", padx=(6, 0))
+            ttk.Button(bt, text=ok, command=self._ok).pack(side="right")
+            self.bind("<Return>", lambda e: self._ok())
+            self.bind("<Escape>", lambda e: self.destroy())
+            self.update_idletasks()
+            self.grab_set()
+            if primeiro:
+                primeiro.focus_set()
+            self.wait_window(self)
+
+        def _ok(self):
+            self.resultado = {k: v.get() for k, v in self._vars.items()}
+            self.destroy()
+
+    class App(tk.Tk):
+        def __init__(self):
+            super().__init__()
+            self.title("Gerador de Chaves de Acesso")
+            self.geometry("980x560")
+            self.minsize(860, 460)
+            ttk.Style(self).theme_use("clam") if "clam" in ttk.Style(self).theme_names() else None
+            self._timer = None
+            self.logado = False
+            init_db()
+            for ev in ("<Any-KeyPress>", "<Any-Button>", "<Motion>"):
+                self.bind_all(ev, self._atividade, add="+")
+            self.mostrar_login()
+
+        # ---------- utilidades ----------
+        def limpar(self):
+            for w in self.winfo_children():
+                w.destroy()
+
+        def erro(self, msg):
+            messagebox.showerror("Atenção", msg, parent=self)
+
+        def _atividade(self, _e=None):
+            if not self.logado:
+                return
+            if self._timer:
+                self.after_cancel(self._timer)
+            self._timer = self.after(INATIVIDADE_MIN * 60 * 1000, self.bloquear)
+
+        def bloquear(self):
+            self.logado = False
+            if self._timer:
+                self.after_cancel(self._timer)
+                self._timer = None
+            self.mostrar_login()
+
+        def mostrar_codigo(self, titulo, texto, codigo):
+            top = tk.Toplevel(self)
+            top.title(titulo)
+            top.transient(self)
+            top.resizable(False, False)
+            f = ttk.Frame(top, padding=16)
+            f.pack()
+            ttk.Label(f, text=texto, wraplength=420, justify="left").pack(anchor="w")
+            var = tk.StringVar(value=codigo)
+            e = ttk.Entry(f, textvariable=var, width=40, font=("Consolas", 13), state="readonly")
+            e.pack(pady=12)
+
+            def copiar():
+                self.clipboard_clear()
+                self.clipboard_append(codigo)
+                btn.config(text="Copiado!")
+
+            bar = ttk.Frame(f)
+            bar.pack(anchor="e")
+            btn = ttk.Button(bar, text="Copiar", command=copiar)
+            btn.pack(side="left", padx=4)
+            ttk.Button(bar, text="Já guardei", command=top.destroy).pack(side="left")
+            top.grab_set()
+            self.wait_window(top)
+            self.clipboard_clear()  # não deixa a chave na área de transferência
+
+        # ---------- login / setup ----------
+        def mostrar_login(self):
+            self.limpar()
+            if not admin_existe():
+                return self.mostrar_setup()
+            f = ttk.Frame(self, padding=30)
+            f.place(relx=0.5, rely=0.5, anchor="center")
+            ttk.Label(f, text="Gerador de Chaves de Acesso", font=("Segoe UI", 16, "bold")).grid(
+                row=0, column=0, columnspan=2, pady=(0, 16))
+            ttk.Label(f, text="Usuário").grid(row=1, column=0, sticky="w", pady=4)
+            ttk.Label(f, text="Senha").grid(row=2, column=0, sticky="w", pady=4)
+            u, s = tk.StringVar(), tk.StringVar()
+            eu = ttk.Entry(f, textvariable=u, width=30)
+            es = ttk.Entry(f, textvariable=s, width=30, show="•")
+            eu.grid(row=1, column=1, padx=(8, 0))
+            es.grid(row=2, column=1, padx=(8, 0))
+
+            def entrar(_e=None):
+                try:
+                    autenticar(u.get(), s.get())
+                except ValueError as ex:
+                    s.set("")
+                    return self.erro(str(ex))
+                self.logado = True
+                self._atividade()
+                self.mostrar_principal()
+
+            ttk.Button(f, text="Entrar", command=entrar).grid(row=3, column=0, columnspan=2, pady=(14, 4), sticky="ew")
+            ttk.Button(f, text="Esqueci a senha (código de recuperação)",
+                       command=self.recuperar).grid(row=4, column=0, columnspan=2, sticky="ew")
+            self.bind("<Return>", entrar)
+            eu.focus_set()
+
+        def mostrar_setup(self):
+            self.limpar()
+            f = ttk.Frame(self, padding=30)
+            f.place(relx=0.5, rely=0.5, anchor="center")
+            ttk.Label(f, text="Primeiro acesso: crie o administrador",
+                      font=("Segoe UI", 15, "bold")).grid(row=0, column=0, columnspan=2, pady=(0, 6))
+            ttk.Label(f, text="Mínimo de 10 caracteres, com letras e números.\n"
+                              "Só você deve saber esta senha.", justify="left").grid(
+                row=1, column=0, columnspan=2, pady=(0, 12))
+            vs = {k: tk.StringVar() for k in ("u", "s", "c")}
+            for i, (rot, k, sh) in enumerate((("Usuário", "u", ""), ("Senha", "s", "•"),
+                                              ("Confirmar senha", "c", "•"))):
+                ttk.Label(f, text=rot).grid(row=2 + i, column=0, sticky="w", pady=4)
+                ttk.Entry(f, textvariable=vs[k], width=30, show=sh).grid(row=2 + i, column=1, padx=(8, 0))
+
+            def criar(_e=None):
+                if vs["s"].get() != vs["c"].get():
+                    return self.erro("As senhas não conferem.")
+                try:
+                    codigo = criar_admin(vs["u"].get(), vs["s"].get())
+                except ValueError as ex:
+                    return self.erro(str(ex))
+                self.mostrar_codigo(
+                    "Código de recuperação",
+                    "Guarde este código em local seguro (fora deste computador, de preferência). "
+                    "É a ÚNICA forma de redefinir a senha se você esquecê-la. Ele não será exibido de novo.",
+                    codigo)
+                self.mostrar_login()
+
+            ttk.Button(f, text="Criar administrador", command=criar).grid(
+                row=5, column=0, columnspan=2, pady=(14, 0), sticky="ew")
+            self.bind("<Return>", criar)
+
+        def recuperar(self):
+            d = FormDialog(self, "Redefinir senha", [
+                {"rotulo": "Código de recuperação", "chave": "cod"},
+                {"rotulo": "Nova senha", "chave": "n1", "tipo": "senha"},
+                {"rotulo": "Confirmar nova senha", "chave": "n2", "tipo": "senha"},
+            ], ok="Redefinir")
+            if not d.resultado:
+                return
+            r = d.resultado
+            if r["n1"] != r["n2"]:
+                return self.erro("As senhas não conferem.")
+            try:
+                novo = redefinir_com_recuperacao(r["cod"], r["n1"])
+            except ValueError as ex:
+                return self.erro(str(ex))
+            self.mostrar_codigo(
+                "Novo código de recuperação",
+                "Senha redefinida. O código anterior foi invalidado; guarde este novo código.", novo)
+            self.mostrar_login()
+
+        # ---------- tela principal ----------
+        def mostrar_principal(self):
+            self.limpar()
+            self.unbind("<Return>")
+            topo = ttk.Frame(self, padding=(10, 8))
+            topo.pack(fill="x")
+            ttk.Label(topo, text=f"Administrador: {usuario_admin()}").pack(side="left")
+            ttk.Button(topo, text="Sair", command=self.bloquear).pack(side="right")
+            ttk.Button(topo, text="Alterar minha senha", command=self.trocar_senha).pack(side="right", padx=6)
+            ttk.Button(topo, text="Auditoria", command=self.ver_auditoria).pack(side="right")
+
+            barra = ttk.Frame(self, padding=(10, 0))
+            barra.pack(fill="x")
+            ttk.Button(barra, text="+ Nova chave", command=self.nova_chave).pack(side="left")
+            ttk.Button(barra, text="Revogar", command=lambda: self.acao("revogar")).pack(side="left", padx=(8, 0))
+            ttk.Button(barra, text="Reativar", command=lambda: self.acao("reativar")).pack(side="left", padx=(4, 0))
+            ttk.Button(barra, text="Renovar validade", command=lambda: self.acao("renovar")).pack(side="left", padx=(4, 0))
+            ttk.Button(barra, text="Regerar chave", command=lambda: self.acao("regerar")).pack(side="left", padx=(4, 0))
+            ttk.Button(barra, text="Testar chave", command=self.testar_chave).pack(side="left", padx=(12, 0))
+            ttk.Button(barra, text="Restaurar", command=self.restaurar).pack(side="right")
+            ttk.Button(barra, text="Backup", command=self.fazer_backup).pack(side="right", padx=4)
+
+            busca = ttk.Frame(self, padding=(10, 8))
+            busca.pack(fill="x")
+            ttk.Label(busca, text="Buscar:").pack(side="left")
+            self.busca = tk.StringVar()
+            self.busca.trace_add("write", lambda *_: self.atualizar())
+            ttk.Entry(busca, textvariable=self.busca, width=40).pack(side="left", padx=6)
+
+            cols = ("id", "empresa", "doc", "chave", "criada", "validade", "status")
+            self.tree = ttk.Treeview(self, columns=cols, show="headings", selectmode="browse")
+            for c, t, w in (("id", "ID", 45), ("empresa", "Empresa / Cliente", 260), ("doc", "CPF/CNPJ", 150),
+                            ("chave", "Chave", 170), ("criada", "Criada em", 100),
+                            ("validade", "Validade", 100), ("status", "Status", 80)):
+                self.tree.heading(c, text=t)
+                self.tree.column(c, width=w, anchor="w")
+            self.tree.tag_configure("Revogada", foreground="#b00020")
+            self.tree.tag_configure("Expirada", foreground="#b26a00")
+            sb = ttk.Scrollbar(self, orient="vertical", command=self.tree.yview)
+            self.tree.configure(yscrollcommand=sb.set)
+            sb.pack(side="right", fill="y", pady=(0, 10))
+            self.tree.pack(fill="both", expand=True, padx=(10, 0), pady=(0, 10))
+            self.tree.bind("<Double-1>", lambda e: self.detalhes())
+            self.rodape = ttk.Label(self, padding=(10, 0, 10, 8))
+            self.rodape.pack(fill="x")
+            self.atualizar()
+
+        def atualizar(self):
+            for i in self.tree.get_children():
+                self.tree.delete(i)
+            rows = listar_clientes(self.busca.get())
+            for r in rows:
+                st = status_de(r)
+                self.tree.insert("", "end", iid=str(r["id"]), tags=(st,), values=(
+                    r["id"], r["razao_social"], formata_documento(r["documento"]),
+                    f"{PREFIXO}-{r['chave_prefixo']}-••••-••••-••••-••••",
+                    r["criada_em"][:10], (r["expira_em"] or "Sem validade")[:10], st))
+            self.rodape.config(text=f"{len(rows)} registro(s). Dê dois cliques em uma linha para ver detalhes.")
+
+        def selecionado(self):
+            sel = self.tree.selection()
+            if not sel:
+                self.erro("Selecione um cliente na lista.")
+                return None
+            return int(sel[0])
+
+        VALIDADES = ["30 dias", "90 dias", "180 dias", "365 dias", "Sem validade"]
+
+        @staticmethod
+        def _dias(txt):
+            return None if txt.startswith("Sem") else int(txt.split()[0])
+
+        def nova_chave(self):
+            d = FormDialog(self, "Nova chave de acesso", [
+                {"rotulo": "Empresa / Cliente", "chave": "nome"},
+                {"rotulo": "CPF ou CNPJ", "chave": "doc"},
+                {"rotulo": "Validade", "chave": "val", "tipo": "opcoes", "opcoes": self.VALIDADES, "padrao": "365 dias"},
+                {"rotulo": "Observação (sistema, etc.)", "chave": "obs"},
+            ], ok="Gerar chave")
+            if not d.resultado:
+                return
+            r = d.resultado
+            try:
+                _, chave = cadastrar_cliente(r["nome"], r["doc"], self._dias(r["val"]), r["obs"])
+            except ValueError as ex:
+                return self.erro(str(ex))
+            self.mostrar_codigo(
+                "Chave gerada",
+                f"Chave de {r['nome']}. Copie e entregue ao cliente agora: por segurança, "
+                "ela NÃO fica gravada e não poderá ser vista de novo (só regerada).", chave)
+            self.atualizar()
+
+        def acao(self, qual):
+            cid = self.selecionado()
+            if cid is None:
+                return
+            c = obter_cliente(cid)
+            try:
+                if qual == "revogar":
+                    if messagebox.askyesno("Revogar", f"Revogar a chave de {c['razao_social']}?\n"
+                                           "O acesso será negado imediatamente.", parent=self):
+                        revogar(cid)
+                elif qual == "reativar":
+                    reativar(cid)
+                elif qual == "renovar":
+                    d = FormDialog(self, "Renovar validade", [
+                        {"rotulo": "Nova validade (a partir de hoje)", "chave": "val", "tipo": "opcoes",
+                         "opcoes": self.VALIDADES, "padrao": "365 dias"}], ok="Renovar")
+                    if d.resultado:
+                        renovar_validade(cid, self._dias(d.resultado["val"]))
+                elif qual == "regerar":
+                    if messagebox.askyesno("Regerar chave", f"Gerar uma NOVA chave para {c['razao_social']}?\n"
+                                           "A chave atual deixará de funcionar.", parent=self):
+                        nova = regerar_chave(cid)
+                        self.mostrar_codigo("Nova chave", "Copie e entregue ao cliente. "
+                                            "Ela não será exibida novamente.", nova)
+            except ValueError as ex:
+                self.erro(str(ex))
+            self.atualizar()
+
+        def detalhes(self):
+            sel = self.tree.selection()
+            if not sel:
+                return
+            c = obter_cliente(int(sel[0]))
+            messagebox.showinfo("Detalhes", (
+                f"Empresa: {c['razao_social']}\n{c['tipo_doc']}: {formata_documento(c['documento'])}\n"
+                f"Chave: {PREFIXO}-{c['chave_prefixo']}-…\nStatus: {status_de(c)}\n"
+                f"Criada em: {c['criada_em']}\nValidade: {c['expira_em'] or 'Sem validade'}\n"
+                f"Revogada em: {c['revogada_em'] or '—'}\nÚltimo uso: {c['ultimo_uso'] or '—'}\n"
+                f"Observação: {c['observacao'] or '—'}"), parent=self)
+
+        def testar_chave(self):
+            d = FormDialog(self, "Testar chave", [
+                {"rotulo": "Chave", "chave": "k"},
+                {"rotulo": "CPF/CNPJ (opcional)", "chave": "doc"}], ok="Testar")
+            if not d.resultado:
+                return
+            r = verificar_chave(d.resultado["k"], d.resultado["doc"] or None)
+            (messagebox.showinfo if r["ok"] else messagebox.showwarning)(
+                "Resultado", r["motivo"] + (f"\n{r['razao_social']}" if r["ok"] else ""), parent=self)
+            self.atualizar()
+
+        def trocar_senha(self):
+            d = FormDialog(self, "Alterar minha senha", [
+                {"rotulo": "Senha atual", "chave": "a", "tipo": "senha"},
+                {"rotulo": "Nova senha", "chave": "n1", "tipo": "senha"},
+                {"rotulo": "Confirmar nova senha", "chave": "n2", "tipo": "senha"}], ok="Alterar")
+            if not d.resultado:
+                return
+            r = d.resultado
+            if r["n1"] != r["n2"]:
+                return self.erro("As senhas não conferem.")
+            try:
+                alterar_senha(r["a"], r["n1"])
+            except ValueError as ex:
+                return self.erro(str(ex))
+            messagebox.showinfo("Pronto", "Senha alterada com sucesso.", parent=self)
+
+        def ver_auditoria(self):
+            top = tk.Toplevel(self)
+            top.title("Auditoria (últimos 200 eventos)")
+            top.geometry("700x400")
+            t = ttk.Treeview(top, columns=("q", "e", "d"), show="headings")
+            for c, tx, w in (("q", "Quando", 150), ("e", "Evento", 180), ("d", "Detalhe", 350)):
+                t.heading(c, text=tx)
+                t.column(c, width=w)
+            for r in ultimos_eventos():
+                t.insert("", "end", values=(r["quando"], r["evento"], r["detalhe"]))
+            t.pack(fill="both", expand=True)
+
+        def fazer_backup(self):
+            nome = f"backup_chaves_{agora():%Y%m%d_%H%M%S}.dalbk"
+            destino = filedialog.asksaveasfilename(
+                parent=self, defaultextension=".dalbk", initialfile=nome,
+                filetypes=[("Backup criptografado", "*.dalbk")])
+            if not destino:
+                return
+            d = FormDialog(self, "Senha do backup", [
+                {"rotulo": "Senha do backup", "chave": "s", "tipo": "senha"},
+                {"rotulo": "Confirmar", "chave": "c", "tipo": "senha"}],
+                aviso="Esta senha é necessária para restaurar. Sem ela o backup não abre.", ok="Criar backup")
+            if not d.resultado:
+                return
+            if d.resultado["s"] != d.resultado["c"]:
+                return self.erro("As senhas não conferem.")
+            try:
+                backup_criptografado(destino, d.resultado["s"])
+            except ValueError as ex:
+                return self.erro(str(ex))
+            messagebox.showinfo("Backup", "Backup criptografado criado com sucesso.\n"
+                                "Guarde uma cópia em outro disco ou local.", parent=self)
+
+        def restaurar(self):
+            origem = filedialog.askopenfilename(parent=self, filetypes=[("Backup criptografado", "*.dalbk")])
+            if not origem:
+                return
+            if not messagebox.askyesno("Restaurar", "Isto SUBSTITUI todos os dados atuais pelos do backup.\n"
+                                       "(Uma cópia do banco atual será mantida.) Continuar?", parent=self):
+                return
+            d = FormDialog(self, "Senha do backup", [
+                {"rotulo": "Senha do backup", "chave": "s", "tipo": "senha"}], ok="Restaurar")
+            if not d.resultado:
+                return
+            try:
+                restaurar_backup(origem, d.resultado["s"])
+            except ValueError as ex:
+                return self.erro(str(ex))
+            messagebox.showinfo("Restaurado", "Backup restaurado. Faça login novamente.", parent=self)
+            self.bloquear()
+
+
+# --------------------------------------------------------------------------
+# Entrada
+# --------------------------------------------------------------------------
+def main(argv):
+    if "--verificar" in argv:
+        i = argv.index("--verificar")
+        chave = argv[i + 1] if i + 1 < len(argv) else ""
+        doc = argv[argv.index("--doc") + 1] if "--doc" in argv and argv.index("--doc") + 1 < len(argv) else None
+        init_db()
+        r = verificar_chave(chave, doc)
+        print(json.dumps(r, ensure_ascii=False))
+        return 0 if r["ok"] else 1
+    if not tk:
+        print("Tkinter não está disponível neste Python.")
+        return 2
+    App().mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
